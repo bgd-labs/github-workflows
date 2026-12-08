@@ -17,10 +17,11 @@ jobs:
     name: Generate artifacts matrix
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix: ${{ steps.set-matrix.outputs.matrix || '[]' }}
       pr_number: ${{ steps.set-matrix.outputs.pr_number }}
     steps:
       - name: Download artifacts
+        id: download
         uses: dawidd6/action-download-artifact@72aaadce3bc708349fc665eee3785cbb1b6e51d0 # v3.1.1
         with:
           run_id: ${{ github.event.workflow_run.id }}
@@ -28,18 +29,64 @@ jobs:
           name: content*
           name_is_regexp: true
           path: /tmp/content
+          if_no_artifact_found: warn
 
       - id: set-matrix
+        if: ${{ steps.download.outputs.found_artifact == 'true' }}
+        shell: bash
         run: |
-          pr_number=$(find /tmp/content/* -maxdepth 2 -name 'pr_number.txt' -print -quit)
-          if test -n "$pr_number"
-          then
-              echo "pr_number=$(cat $pr_number)" >> $GITHUB_OUTPUT
-              rm /tmp/content/**/pr_number.txt
+          set -euo pipefail
+
+          base_dir="/tmp/content"
+          real_base="$(realpath "$base_dir")"
+
+          # Reject any symlinks inside the downloaded artifact tree
+          if [[ -n "$(find "$base_dir" -type l -print -quit)" ]]; then
+            echo "::error::Symlinks are not allowed in comment artifacts"
+            exit 1
           fi
-          echo "matrix=$(ls /tmp/content/**/*.txt | jq -R -s -c 'split("\n")[:-1]')" >> $GITHUB_OUTPUT
+
+          # Safely extract and validate pr_number (strict positive integer, regular file only)
+          pr_file="$(find "$base_dir" -mindepth 2 -maxdepth 3 -type f -name 'pr_number.txt' -print -quit)"
+          if [[ -n "$pr_file" ]]; then
+            pr_real="$(realpath -- "$pr_file")"
+            if [[ "$pr_real" != "$real_base"/* ]]; then
+              echo "::error::Rejected pr_number.txt outside artifact directory"
+              exit 1
+            fi
+            pr_val="$(cat -- "$pr_real")"
+            if [[ ! "$pr_val" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid pr_number.txt value"
+              exit 1
+            fi
+            printf 'pr_number=%s\n' "$pr_val" >> "$GITHUB_OUTPUT"
+            find "$base_dir" -mindepth 2 -maxdepth 3 -name 'pr_number.txt' -delete
+          fi
+
+          # Collect regular *.txt files and enforce strict path allowlist
+          valid_files=()
+          while IFS= read -r -d '' file; do
+            real_file="$(realpath -- "$file")"
+            if [[ "$real_file" != "$real_base"/* ]]; then
+              echo "::error::Rejected artifact file outside base directory"
+              exit 1
+            fi
+            if [[ "$file" == *".."* || ! "$file" =~ ^/tmp/content/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.txt$ ]]; then
+              echo "::error::Rejected unsafe artifact path"
+              exit 1
+            fi
+            valid_files+=("$file")
+          done < <(find "$base_dir" -mindepth 2 -maxdepth 3 -type f -name '*.txt' -print0 | LC_ALL=C sort -z)
+
+          if (( ${#valid_files[@]} == 0 )); then
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+          else
+            matrix_json="$(printf '%s\0' "${valid_files[@]}" | jq -R -s -c 'split("\u0000")[:-1]')"
+            printf 'matrix=%s\n' "$matrix_json" >> "$GITHUB_OUTPUT"
+          fi
   comment:
     needs: artifacts
+    if: ${{ needs.artifacts.outputs.matrix != '' && needs.artifacts.outputs.matrix != '[]' }}
     name: Comment Bot
     runs-on: ubuntu-latest
     strategy:
@@ -56,22 +103,46 @@ jobs:
           path: /tmp/content
 
       - name: Prepare comment
+        shell: bash
+        env:
+          ARTIFACT_PATH: ${{ matrix.artifact }}
         run: |
-          echo "<!-- ${{ matrix.artifact }} -->" > /tmp/comment
-          cat ${{ matrix.artifact }} >> /tmp/comment
+          set -euo pipefail
+
+          base_dir="/tmp/content"
+          real_base="$(realpath "$base_dir")"
+
+          if [[ "$ARTIFACT_PATH" == *".."* || ! "$ARTIFACT_PATH" =~ ^/tmp/content/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.txt$ ]]; then
+            echo "::error::Rejected unsafe artifact path"
+            exit 1
+          fi
+
+          if [[ ! -f "$ARTIFACT_PATH" || -L "$ARTIFACT_PATH" ]]; then
+            echo "::error::Artifact path must be a regular file"
+            exit 1
+          fi
+
+          real_file="$(realpath -- "$ARTIFACT_PATH")"
+          if [[ "$real_file" != "$real_base"/* ]]; then
+            echo "::error::Resolved artifact path escapes base directory"
+            exit 1
+          fi
+
+          printf '<!-- %s -->\n' "$ARTIFACT_PATH" > /tmp/comment
+          cat -- "$real_file" >> /tmp/comment
 
       - name: Find Comment
-        uses: peter-evans/find-comment@v3
+        uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3
         id: fc
-        if: ${{ needs.artifacts.outputs.pr_number != null }}
+        if: ${{ needs.artifacts.outputs.pr_number != '' }}
         with:
           issue-number: ${{ needs.artifacts.outputs.pr_number }}
           comment-author: "github-actions[bot]"
           body-includes: <!-- ${{ matrix.artifact }} -->
 
       - name: Create or update pr comment
-        uses: peter-evans/create-or-update-comment@v4
-        if: ${{ needs.artifacts.outputs.pr_number != null }}
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4
+        if: ${{ needs.artifacts.outputs.pr_number != '' }}
         with:
           token: ${{ github.token }}
           comment-id: ${{ steps.fc.outputs.comment-id }}
@@ -80,8 +151,8 @@ jobs:
           edit-mode: replace
 
       - name: Create or update commit comment
-        uses: peter-evans/commit-comment@v3
-        if: ${{ needs.artifacts.outputs.pr_number == null }}
+        uses: peter-evans/commit-comment@5a6f8285b8f2e8376e41fe1b563db48e6cf78c09 # v3
+        if: ${{ needs.artifacts.outputs.pr_number == '' }}
         with:
           token: ${{ secrets.READ_ONLY_PAT || github.token }}
           sha: ${{ github.event.workflow_run.head_sha }}
