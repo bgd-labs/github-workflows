@@ -11,6 +11,10 @@ on:
     branches:
       - main
 
+permissions:
+  actions: read
+  contents: read
+
 jobs:
   test:
     name: Foundry build n test
@@ -56,6 +60,3 @@ jobs:
         run: |
           echo "tests failed"
           exit 1
-  release:
-    needs: [test]
-    uses: ./.github/workflows/release.yml
