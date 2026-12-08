@@ -22,10 +22,69 @@ outputs:
 runs:
   using: "composite"
   steps:
-    # in all mode we simply run all tests
+    # in changed mode we determine changed test(*.t.sol) files via local git diff
+    # (no API 300-file cap and no pull-requests:read needed); if the base cannot be
+    # resolved locally, we fall back to running the full test suite.
+    - name: Get all changed *.t.sol file(s)
+      if: ${{ inputs.MODE == 'CHANGED' }}
+      id: changed-files
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        mkdir -p .github/outputs
+
+        fallback_to_all() {
+          echo "::warning::$1; falling back to full test suite"
+          echo "fallback_all=true" >> "$GITHUB_OUTPUT"
+          echo "any_changed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        }
+
+        diff_tmp="$(mktemp)"
+        trap 'rm -f "$diff_tmp"' EXIT
+
+        if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "pull_request_target" ]]; then
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            git fetch --no-tags --depth=2 origin "$GITHUB_REF" >/dev/null 2>&1 || true
+          fi
+
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=d -z HEAD^1 HEAD > "$diff_tmp" \
+              || fallback_to_all "Could not diff PR merge commit locally"
+          elif [[ -n "$BASE_REF" ]] && git fetch --no-tags --filter=blob:none origin "$BASE_REF" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=d -z FETCH_HEAD...HEAD > "$diff_tmp" \
+              || fallback_to_all "Could not compute merge-base diff against ${BASE_REF}"
+          else
+            fallback_to_all "Could not resolve PR base commit for local git diff"
+          fi
+        elif [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --filter=blob:none origin "$BEFORE_SHA" >/dev/null 2>&1 \
+              || fallback_to_all "Could not fetch base commit ${BEFORE_SHA}"
+          fi
+          git diff --name-only --diff-filter=d -z "$BEFORE_SHA" HEAD > "$diff_tmp" \
+            || fallback_to_all "Could not diff against base commit ${BEFORE_SHA}"
+        else
+          fallback_to_all "No previous commit available for push diff"
+        fi
+
+        jq -R -s -c 'split("\u0000")[:-1] | map(select(test("^src/.*\\.t\\.sol$")))' < "$diff_tmp" \
+          > .github/outputs/all_changed_files.json
+        echo "fallback_all=false" >> "$GITHUB_OUTPUT"
+        if [[ "$(jq 'length' .github/outputs/all_changed_files.json)" -gt 0 ]]; then
+          echo "any_changed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "any_changed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    # in all mode (or when changed-file diff falls back) we run all tests
     - name: Test All
       id: all
-      if: ${{ inputs.MODE == 'ALL' }}
+      if: ${{ inputs.MODE == 'ALL' || steps.changed-files.outputs.fallback_all == 'true' }}
       shell: bash
       run: |
         forge test -vv | sed -r 's/\x1B\[([0-9]{1,3}(;[0-9]{1,2})?)?[mGK]//g' | tee /tmp/foundry_test
@@ -36,49 +95,15 @@ runs:
         FORGE_SNAPSHOT_CHECK: ${{ inputs.FORGE_SNAPSHOT_CHECK }}
         FOUNDRY_PROFILE: ${{ inputs.FOUNDRY_PROFILE }}
 
-    # in changed mode we need to get all changed test(*.t.sol) files and run tests on them specifically
-    - name: Get all changed *.t.sol file(s)
-      if: ${{ inputs.MODE == 'CHANGED' }}
-      id: changed-files
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        EVENT_NAME: ${{ github.event_name }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        BEFORE_SHA: ${{ github.event.before }}
-        HEAD_SHA: ${{ github.sha }}
-      run: |
-        set -euo pipefail
-        mkdir -p .github/outputs
-
-        if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "pull_request_target" ]]; then
-          raw_files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | select(.status != "removed") | .filename')"
-        elif [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
-          raw_files="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BEFORE_SHA}...${HEAD_SHA}" --jq '.files[] | select(.status != "removed") | .filename')"
-        else
-          raw_files="$(git diff-tree --no-commit-id --name-only --diff-filter=d -r HEAD)"
-        fi
-
-        printf '%s\n' "$raw_files" \
-          | { grep -E '^src/.*\.t\.sol$' || true; } \
-          | jq -R -s -c 'split("\n") | map(select(length > 0))' \
-          > .github/outputs/all_changed_files.json
-
-        if [[ "$(jq 'length' .github/outputs/all_changed_files.json)" -gt 0 ]]; then
-          echo "any_changed=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "any_changed=false" >> "$GITHUB_OUTPUT"
-        fi
-
     - name: Log changed test files
-      if: ${{ inputs.MODE == 'CHANGED' && steps.changed-files.outputs.any_changed == 'true' }}
+      if: ${{ inputs.MODE == 'CHANGED' && steps.changed-files.outputs.fallback_all != 'true' && steps.changed-files.outputs.any_changed == 'true' }}
       shell: bash
       run: |
         cat .github/outputs/all_changed_files.json
 
     - name: Test Changed
       id: changed
-      if: ${{ inputs.MODE == 'CHANGED' && steps.changed-files.outputs.any_changed == 'true' }}
+      if: ${{ inputs.MODE == 'CHANGED' && steps.changed-files.outputs.fallback_all != 'true' && steps.changed-files.outputs.any_changed == 'true' }}
       shell: bash
       run: |
         status=0

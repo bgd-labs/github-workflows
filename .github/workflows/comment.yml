@@ -31,6 +31,14 @@ jobs:
 
       - id: set-matrix
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_RUN_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          WORKFLOW_RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
         run: |
           set -euo pipefail
 
@@ -48,10 +56,12 @@ jobs:
             exit 1
           fi
 
-          # Safely extract and validate pr_number (strict positive integer, regular file only)
+          # Bind PR comments strictly to the PR that triggered this workflow_run.
+          # Never trust pr_number.txt on its own: verify against GitHub's run metadata / API.
           # actions/download-artifact@v8 extracts into /tmp/content directly for a single matching
           # artifact (depth 1) or /tmp/content/<artifact-name>/ for multiple artifacts (depth 2).
           pr_file="$(find "$base_dir" -mindepth 1 -maxdepth 3 -type f -name 'pr_number.txt' -print -quit)"
+          pr_hint=""
           if [[ -n "$pr_file" ]]; then
             pr_real="$(realpath -- "$pr_file")"
             if [[ "$pr_real" != "$real_base"/* ]]; then
@@ -63,8 +73,47 @@ jobs:
               echo "::error::Invalid pr_number.txt value"
               exit 1
             fi
-            printf 'pr_number=%s\n' "$pr_val" >> "$GITHUB_OUTPUT"
+            pr_hint="$pr_val"
             find "$base_dir" -mindepth 1 -maxdepth 3 -name 'pr_number.txt' -delete
+          fi
+
+          if [[ "$WORKFLOW_RUN_EVENT" == "pull_request" || "$WORKFLOW_RUN_EVENT" == "pull_request_target" ]]; then
+            verified_pr=""
+
+            # 1. Same-repo PRs include the authoritative PR number in workflow_run.pull_requests
+            if [[ "$WORKFLOW_RUN_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              verified_pr="$WORKFLOW_RUN_PR_NUMBER"
+            fi
+
+            # 2. Fork PRs omit workflow_run.pull_requests; verify pr_number.txt hint against GitHub API
+            if [[ -z "$verified_pr" && -n "$pr_hint" && -n "$WORKFLOW_RUN_HEAD_SHA" && -n "$WORKFLOW_RUN_HEAD_REPO" ]]; then
+              matched="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_hint}" 2>/dev/null \
+                | jq -r --arg sha "$WORKFLOW_RUN_HEAD_SHA" --arg repo "$WORKFLOW_RUN_HEAD_REPO" \
+                  'if .head.sha == $sha and .head.repo.full_name == $repo then .number else empty end' || true)"
+              if [[ "$matched" =~ ^[1-9][0-9]*$ ]]; then
+                verified_pr="$matched"
+              fi
+            fi
+
+            # 3. Fallback: resolve uniquely by head owner:branch + head SHA + head repo
+            if [[ -z "$verified_pr" && -n "$WORKFLOW_RUN_HEAD_OWNER" && -n "$WORKFLOW_RUN_HEAD_BRANCH" && -n "$WORKFLOW_RUN_HEAD_SHA" && -n "$WORKFLOW_RUN_HEAD_REPO" ]]; then
+              matched="$(gh api -X GET --paginate "repos/${GITHUB_REPOSITORY}/pulls" \
+                -f state=open \
+                -f "head=${WORKFLOW_RUN_HEAD_OWNER}:${WORKFLOW_RUN_HEAD_BRANCH}" 2>/dev/null \
+                | jq -r -s --arg sha "$WORKFLOW_RUN_HEAD_SHA" --arg repo "$WORKFLOW_RUN_HEAD_REPO" \
+                  '[add[] | select(.head.sha == $sha and .head.repo.full_name == $repo) | .number] | if length == 1 then .[0] else empty end' || true)"
+              if [[ "$matched" =~ ^[1-9][0-9]*$ ]]; then
+                verified_pr="$matched"
+              fi
+            fi
+
+            if [[ -z "$verified_pr" ]]; then
+              echo "::warning::Could not verify triggering PR for workflow_run; skipping comment"
+              echo "matrix=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            printf 'pr_number=%s\n' "$verified_pr" >> "$GITHUB_OUTPUT"
           fi
 
           # Collect regular *.txt files and enforce strict path allowlist
