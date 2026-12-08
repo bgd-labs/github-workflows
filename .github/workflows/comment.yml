@@ -1,6 +1,6 @@
 # By calling this ci via `workflow_call` from another ci it has permissions to comment on prs from forks
-# This action expects the a artifact named `content` to be present in the workflow run
-# If the artifact contains a pr_number.txt, the action will comment on that pr. If not it comments on the commit.
+# This action expects an artifact matching `content*` to be present in the workflow run
+# For PR-triggered runs, the target PR is resolved from GitHub's workflow_run metadata; for non-PR runs it comments on the commit.
 # The content of the messages composed by concatenating all *.txt files within content into a single file
 # If you want to enforce a specific order, you need to name the files in a way that sorts in the desired order
 name: comment-pr-results
@@ -16,30 +16,105 @@ jobs:
   artifacts:
     name: Generate artifacts matrix
     runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.id != '' }}
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix: ${{ steps.set-matrix.outputs.matrix || '[]' }}
       pr_number: ${{ steps.set-matrix.outputs.pr_number }}
     steps:
       - name: Download artifacts
-        uses: dawidd6/action-download-artifact@72aaadce3bc708349fc665eee3785cbb1b6e51d0 # v3.1.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          run_id: ${{ github.event.workflow_run.id }}
-          github_token: ${{ secrets.READ_ONLY_PAT || github.token }}
-          name: content*
-          name_is_regexp: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.READ_ONLY_PAT || github.token }}
+          pattern: content*
           path: /tmp/content
 
       - id: set-matrix
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_RUN_PULL_REQUESTS: ${{ toJson(github.event.workflow_run.pull_requests) }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          WORKFLOW_RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
         run: |
-          pr_number=$(find /tmp/content/* -maxdepth 2 -name 'pr_number.txt' -print -quit)
-          if test -n "$pr_number"
-          then
-              echo "pr_number=$(cat $pr_number)" >> $GITHUB_OUTPUT
-              rm /tmp/content/**/pr_number.txt
+          set -euo pipefail
+
+          base_dir="/tmp/content"
+          if [[ ! -d "$base_dir" ]]; then
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "matrix=$(ls /tmp/content/**/*.txt | jq -R -s -c 'split("\n")[:-1]')" >> $GITHUB_OUTPUT
+
+          real_base="$(realpath "$base_dir")"
+
+          # Reject any symlinks inside the downloaded artifact tree
+          if [[ -n "$(find "$base_dir" -type l -print -quit)" ]]; then
+            echo "::error::Symlinks are not allowed in comment artifacts"
+            exit 1
+          fi
+
+          # Remove legacy pr_number.txt files so they are never treated as comment bodies
+          # or trusted as a write target.
+          find "$base_dir" -mindepth 1 -maxdepth 3 -name 'pr_number.txt' -delete
+
+          # Bind PR comments strictly and uniquely to the triggering PR using GitHub metadata only.
+          if [[ "$WORKFLOW_RUN_EVENT" == "pull_request" || "$WORKFLOW_RUN_EVENT" == "pull_request_target" ]]; then
+            verified_pr=""
+            pr_count="$(printf '%s' "$WORKFLOW_RUN_PULL_REQUESTS" | jq -r 'if type == "array" then length else 0 end')"
+
+            if [[ "$pr_count" -eq 1 ]]; then
+              candidate="$(printf '%s' "$WORKFLOW_RUN_PULL_REQUESTS" | jq -r '.[0].number // empty')"
+              if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
+                verified_pr="$candidate"
+              fi
+            elif [[ "$pr_count" -eq 0 && -n "$WORKFLOW_RUN_HEAD_OWNER" && -n "$WORKFLOW_RUN_HEAD_BRANCH" && -n "$WORKFLOW_RUN_HEAD_SHA" && -n "$WORKFLOW_RUN_HEAD_REPO" ]]; then
+              # Fork PRs omit workflow_run.pull_requests; resolve uniquely via GitHub API
+              matched="$(gh api -X GET --paginate "repos/${GITHUB_REPOSITORY}/pulls" \
+                -f state=open \
+                -f "head=${WORKFLOW_RUN_HEAD_OWNER}:${WORKFLOW_RUN_HEAD_BRANCH}" 2>/dev/null \
+                | jq -r -s --arg sha "$WORKFLOW_RUN_HEAD_SHA" --arg repo "$WORKFLOW_RUN_HEAD_REPO" \
+                  '[add[] | select(.head.sha == $sha and .head.repo.full_name == $repo) | .number] | if length == 1 then .[0] else empty end' || true)"
+              if [[ "$matched" =~ ^[1-9][0-9]*$ ]]; then
+                verified_pr="$matched"
+              fi
+            fi
+
+            if [[ -z "$verified_pr" ]]; then
+              echo "::warning::Could not resolve a unique triggering PR for workflow_run; skipping comment"
+              echo "matrix=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            printf 'pr_number=%s\n' "$verified_pr" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Collect regular *.txt files and enforce strict path allowlist
+          valid_files=()
+          while IFS= read -r -d '' file; do
+            real_file="$(realpath -- "$file")"
+            if [[ "$real_file" != "$real_base"/* ]]; then
+              echo "::error::Rejected artifact file outside base directory"
+              exit 1
+            fi
+            if [[ "$file" == *".."* || ! "$file" =~ ^/tmp/content/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.txt$ ]]; then
+              echo "::error::Rejected unsafe artifact path"
+              exit 1
+            fi
+            valid_files+=("$file")
+          done < <(find "$base_dir" -mindepth 1 -maxdepth 3 -type f -name '*.txt' -print0 | LC_ALL=C sort -z)
+
+          if (( ${#valid_files[@]} == 0 )); then
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+          else
+            matrix_json="$(printf '%s\0' "${valid_files[@]}" | jq -R -s -c 'split("\u0000")[:-1]')"
+            printf 'matrix=%s\n' "$matrix_json" >> "$GITHUB_OUTPUT"
+          fi
   comment:
     needs: artifacts
+    if: ${{ needs.artifacts.outputs.matrix != '' && needs.artifacts.outputs.matrix != '[]' }}
     name: Comment Bot
     runs-on: ubuntu-latest
     strategy:
@@ -47,31 +122,54 @@ jobs:
         artifact: ${{ fromJson(needs.artifacts.outputs.matrix) }}
     steps:
       - name: Download artifacts
-        uses: dawidd6/action-download-artifact@72aaadce3bc708349fc665eee3785cbb1b6e51d0 # v3.1.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          run_id: ${{ github.event.workflow_run.id }}
-          github_token: ${{ secrets.READ_ONLY_PAT || github.token }}
-          name: content*
-          name_is_regexp: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.READ_ONLY_PAT || github.token }}
+          pattern: content*
           path: /tmp/content
 
       - name: Prepare comment
+        shell: bash
+        env:
+          ARTIFACT_PATH: ${{ matrix.artifact }}
         run: |
-          echo "<!-- ${{ matrix.artifact }} -->" > /tmp/comment
-          cat ${{ matrix.artifact }} >> /tmp/comment
+          set -euo pipefail
+
+          base_dir="/tmp/content"
+          real_base="$(realpath "$base_dir")"
+
+          if [[ "$ARTIFACT_PATH" == *".."* || ! "$ARTIFACT_PATH" =~ ^/tmp/content/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.txt$ ]]; then
+            echo "::error::Rejected unsafe artifact path"
+            exit 1
+          fi
+
+          if [[ ! -f "$ARTIFACT_PATH" || -L "$ARTIFACT_PATH" ]]; then
+            echo "::error::Artifact path must be a regular file"
+            exit 1
+          fi
+
+          real_file="$(realpath -- "$ARTIFACT_PATH")"
+          if [[ "$real_file" != "$real_base"/* ]]; then
+            echo "::error::Resolved artifact path escapes base directory"
+            exit 1
+          fi
+
+          printf '<!-- %s -->\n' "$ARTIFACT_PATH" > /tmp/comment
+          cat -- "$real_file" >> /tmp/comment
 
       - name: Find Comment
-        uses: peter-evans/find-comment@v3
+        uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
         id: fc
-        if: ${{ needs.artifacts.outputs.pr_number != null }}
+        if: ${{ needs.artifacts.outputs.pr_number != '' }}
         with:
           issue-number: ${{ needs.artifacts.outputs.pr_number }}
           comment-author: "github-actions[bot]"
           body-includes: <!-- ${{ matrix.artifact }} -->
 
       - name: Create or update pr comment
-        uses: peter-evans/create-or-update-comment@v4
-        if: ${{ needs.artifacts.outputs.pr_number != null }}
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        if: ${{ needs.artifacts.outputs.pr_number != '' }}
         with:
           token: ${{ github.token }}
           comment-id: ${{ steps.fc.outputs.comment-id }}
@@ -80,8 +178,8 @@ jobs:
           edit-mode: replace
 
       - name: Create or update commit comment
-        uses: peter-evans/commit-comment@v3
-        if: ${{ needs.artifacts.outputs.pr_number == null }}
+        uses: peter-evans/commit-comment@f6d60c65d05bb59f750fa51ad3de1d443ba0eb52 # v4.0.0
+        if: ${{ needs.artifacts.outputs.pr_number == '' }}
         with:
           token: ${{ secrets.READ_ONLY_PAT || github.token }}
           sha: ${{ github.event.workflow_run.head_sha }}

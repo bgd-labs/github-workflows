@@ -37,7 +37,6 @@ Per default the workflow will assume your `.env.example` contains variables that
 jobs:
   test:
     uses: bgd-labs/github-workflows/.github/workflows/foundry-test.yml@main
-    mode: ALL # or CHANGED
     # to inherit all secrets
     secrets: inherit
     # to inherit specific secrets

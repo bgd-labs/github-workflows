@@ -13,7 +13,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: bgd-labs/github-workflows/.github/actions/setup-node@main
 
@@ -22,7 +22,7 @@ jobs:
 
       - name: release
         run: |
-          standard-version --prerelease ${{ github.sha }} --skip.changelog --skip.commit --skip.tag
+          standard-version --prerelease "$GITHUB_SHA" --skip.changelog --skip.commit --skip.tag
 
       - name: Publish
         run: npm publish --tag beta

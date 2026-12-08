@@ -4,10 +4,12 @@ description: Compares gas on default branch against the pr
 runs:
   using: "composite"
   steps:
-    - uses: bgd-labs/action-foundry-gas-diff@main
+    - uses: bgd-labs/action-foundry-gas-diff@4223d7edaeae198d98cc96233ec478d7996740a6 # main
       id: gas
 
     - name: Prepare comment
       shell: bash
+      env:
+        REPORT: ${{ steps.gas.outputs.report }}
       run: |
-        printf '%s' "${{ steps.gas.outputs.report }}" > /tmp/content/gas.txt
+        printf '%s' "$REPORT" > /tmp/content/gas.txt

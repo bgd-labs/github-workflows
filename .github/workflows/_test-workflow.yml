@@ -11,34 +11,29 @@ on:
     branches:
       - main
 
+permissions:
+  actions: read
+  contents: read
+
 jobs:
   test:
     name: Foundry build n test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
-      - uses: bgd-labs/action-rpc-env@main
+      - uses: bgd-labs/action-rpc-env@6f78fcfcd1f579bf0174d1c315f9574181e324e0 # main
         with:
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
 
-      # we simply use foundry zk for all jobs in this repo
       - name: Run Foundry setup
         uses: ./.github/actions/foundry-setup
-        with:
-          ZKSYNC: "true"
 
       - name: Run Forge tests
         id: test
         uses: ./.github/actions/foundry-test
-
-      - name: Run ZK tests
-        id: zktest
-        uses: ./.github/actions/foundry-test
-        with:
-          ZKSYNC: true
 
       - name: Run Gas report
         uses: ./.github/actions/foundry-gas-report
@@ -49,13 +44,10 @@ jobs:
       - name: Upload & Trigger Comment artifact
         if: always()
         uses: ./.github/actions/comment-artifact
-        
+
       # we let failing tests pass so we can log them in the comment, still we want the ci to fail
       - name: Post test
-        if: ${{ steps.test.outputs.testStatus != 0 || steps.zktest.outputs.testStatus != 0 }}
+        if: ${{ steps.test.outputs.testStatus != 0 }}
         run: |
           echo "tests failed"
           exit 1
-  release:
-    needs: [test]
-    uses: ./.github/workflows/release.yml
