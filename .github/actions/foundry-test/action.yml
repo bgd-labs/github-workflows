@@ -47,7 +47,10 @@ runs:
         diff_tmp="$(mktemp)"
         trap 'rm -f "$diff_tmp"' EXIT
 
-        if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "pull_request_target" ]]; then
+        if [[ "$EVENT_NAME" == "pull_request_target" ]]; then
+          echo "::error::MODE=CHANGED is not supported on pull_request_target (default checkout is the base branch, not the PR); use pull_request instead"
+          exit 1
+        elif [[ "$EVENT_NAME" == "pull_request" ]]; then
           if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             git fetch --no-tags --depth=2 origin "$GITHUB_REF" >/dev/null 2>&1 || true
           fi
