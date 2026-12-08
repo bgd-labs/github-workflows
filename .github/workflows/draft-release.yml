@@ -7,7 +7,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -24,21 +24,23 @@ jobs:
       - name: release
         run: |
           standard-version --message "chore(main): release v%s :rocket: :tada:" --skip.tag
-          git checkout -b release/${{ github.sha }}
-          git push origin release/${{ github.sha }}
+          git checkout -b "release/${GITHUB_SHA}"
+          git push origin "release/${GITHUB_SHA}"
 
       - name: version
         id: version
-        run: echo "version=$(node -pe "require('./package.json').version")" >> $GITHUB_ENV
+        run: echo "version=$(node -pe "require('./package.json').version")" >> "$GITHUB_ENV"
 
-      - uses: actions/github-script@v6
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERSION: ${{ env.version }}
         with:
           script: |
-            github.rest.pulls.create({
-              title: 'chore(main): release ${{ env.version }} :rocket: :tada:',
+            await github.rest.pulls.create({
+              title: `chore(main): release ${process.env.VERSION} :rocket: :tada:`,
               body: 'Please review and refine the changelog carefully, before approving this pr.',
               owner: context.repo.owner,
               repo: context.repo.repo,
-              head: 'release/${{ github.sha }}',
-              base: '${{ github.event.repository.default_branch }}'
+              head: `release/${context.sha}`,
+              base: context.payload.repository.default_branch
             })

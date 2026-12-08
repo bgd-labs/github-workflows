@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       ### Setup ###
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           token: ${{ secrets.READ_ONLY_PAT || github.token }}
@@ -46,7 +46,7 @@ jobs:
           sudo swapon /swapfile
           sudo swapon --show
 
-      - uses: bgd-labs/action-rpc-env@5191193b0de7443bda94b6f42092c83e32464adc
+      - uses: bgd-labs/action-rpc-env@6f78fcfcd1f579bf0174d1c315f9574181e324e0 # main
         with:
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
           QUICKNODE_TOKEN: ${{ secrets.QUICKNODE_TOKEN }}

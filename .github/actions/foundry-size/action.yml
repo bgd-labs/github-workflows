@@ -6,13 +6,14 @@ runs:
   steps:
     - name: Download previous sizes report
       if: ${{ github.event_name == 'pull_request' }}
-      uses: dawidd6/action-download-artifact@72aaadce3bc708349fc665eee3785cbb1b6e51d0 # v3.1.1
+      uses: dawidd6/action-download-artifact@a92c7ae74cf1df8810783758581e485ac3aaa309 # v28
       with:
         branch: ${{ github.base_ref }}
         name: sizes-report
         if_no_artifact_found: warn
         path: /tmp/
         check_artifacts: true
+        allow_forks: false
 
     - name: Generate Report
       shell: bash
@@ -27,14 +28,14 @@ runs:
         fi
 
     - name: Upload sizes report
-      uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: always()
       with:
         name: sizes-report
         path: /tmp/sizes.json
 
     - name: Compare reports
-      uses: bgd-labs/action-forge-sizes@main
+      uses: bgd-labs/action-forge-sizes@d2b47be6637ad01e3707cd15d32b0e60af42b68d # main
       if: always() && github.event_name == 'pull_request'
       id: sizes
       with:
@@ -45,5 +46,7 @@ runs:
     - name: Prepare reports comment
       if: always() && github.event_name == 'pull_request'
       shell: bash
+      env:
+        REPORT: ${{ steps.sizes.outputs.report }}
       run: |
-        printf '%s' "${{ steps.sizes.outputs.report }}" > /tmp/content/forge-sizes.txt
+        printf '%s' "$REPORT" > /tmp/content/forge-sizes.txt
