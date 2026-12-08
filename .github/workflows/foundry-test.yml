@@ -3,9 +3,6 @@ name: foundry test
 on:
   workflow_call:
     inputs:
-      mode:
-        default: "ALL"
-        type: "string"
       compareGas:
         default: true
         type: boolean
@@ -72,8 +69,6 @@ jobs:
       - name: Run Forge tests
         id: test
         uses: bgd-labs/github-workflows/.github/actions/foundry-test@main
-        with:
-          MODE: ${{ inputs.mode }}
 
       ### Extended reports ###
       - name: Run Lcov report
